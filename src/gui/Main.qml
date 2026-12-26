@@ -18,9 +18,27 @@ ApplicationWindow {
     title: "AX310"
     color: Theme.chassis
 
+    property bool keepRunningOnClose: false
+    property bool trayAvailable: false
+
+    onClosing: function(close) {
+        if (window.keepRunningOnClose) {
+            close.accepted = false
+            if (window.trayAvailable)
+                window.hide()
+            else
+                window.showMinimized()
+        }
+    }
+
     readonly property int mix: ax310Device ? ax310Device.selectedMix : 0
     readonly property color accent: Theme.mixColor(window.mix)
     readonly property bool online: ax310Device ? ax310Device.isConnected : false
+
+    ButtonEditor {
+        id: buttonEditor
+        parent: Overlay.overlay
+    }
 
     // ── status ───────────────────────────────────────────────────────────
 
@@ -75,6 +93,27 @@ ApplicationWindow {
             anchors.rightMargin: Theme.step
             anchors.verticalCenter: parent.verticalCenter
             spacing: 0
+
+            Button {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: window.keepRunningOnClose && !window.trayAvailable
+                width: 78
+                height: 28
+                text: "Salir"
+                onClicked: {
+                    window.keepRunningOnClose = false
+                    Qt.quit()
+                }
+            }
+
+            Button {
+                objectName: "openButtonEditor"
+                anchors.verticalCenter: parent.verticalCenter
+                width: 108
+                height: 28
+                text: "Botones RGB"
+                onClicked: buttonEditor.open()
+            }
 
             Repeater {
                 model: ["Creator", "Audience"]

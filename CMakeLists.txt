@@ -52,7 +52,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 include(CPM)
 
-find_package(Qt6 COMPONENTS Core Gui Qml Quick Concurrent REQUIRED)
+find_package(Qt6 COMPONENTS Core Gui Qml Quick Concurrent Network Widgets REQUIRED)
 
 # Dependencies are pinned to a release tag, never to a moving branch: a build
 # that changes because upstream moved is not a build anyone can reason about.

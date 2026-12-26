@@ -4,18 +4,30 @@
 
 #include <ax310/IConsole.hpp>
 
+#include <QAction>
+#include <QApplication>
 #include <QBuffer>
 #include <QCommandLineParser>
+#include <QDir>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QImage>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QLockFile>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickView>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
+#include <QStandardPaths>
+#include <QStyle>
+#include <QSystemTrayIcon>
 #include <QThreadPool>
 #include <QTimer>
+#include <QVariantMap>
 
 #include <atomic>
 #include <csignal>
@@ -122,7 +134,9 @@ int main(int argc, char* argv[])
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
 
     ax310::SystemConsole console;
-    QGuiApplication app(argc, argv);
+    QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
+    app.setDesktopFileName(QStringLiteral("ax310-control"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription("AX310 Driver & Demo");
@@ -145,7 +159,7 @@ int main(int argc, char* argv[])
     parser.addOption(showScreenOption);
     QCommandLineOption const minimisedOption(
         QStringList() << "m" << "start-minimised",
-        "Start with the window minimised to the taskbar rather than on screen");
+        "Start in the system tray, or minimised to the taskbar if unavailable");
     parser.addOption(minimisedOption);
     QCommandLineOption const verboseOption(QStringList() << "v" << "verbose",
                                            "Log every HID report and decoded event");
@@ -202,6 +216,35 @@ int main(int argc, char* argv[])
     bool const startMinimised = parser.isSet(minimisedOption);
     auto const logLevel = parser.isSet(verboseOption) ? ax310::LogLevel::Debug : ax310::LogLevel::Info;
 
+#ifdef Q_OS_LINUX
+    // One control process per graphical user. The lock protects the USB device;
+    // a subsequent menu launch asks the running window to become visible.
+    auto const runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtime.isEmpty())
+        return refuse(console, parser, u"No se encontró el directorio de sesión del usuario."_s);
+
+    auto const socketName = QDir(runtime).filePath(u"ax310-control.sock"_s);
+    QLockFile instanceLock(QDir(runtime).filePath(u"ax310-control.lock"_s));
+    instanceLock.setStaleLockTime(0);
+    if (!instanceLock.tryLock(0))
+    {
+        QLocalSocket existing;
+        existing.connectToServer(socketName);
+        if (existing.waitForConnected(750))
+        {
+            existing.disconnectFromServer();
+            return EXIT_SUCCESS;
+        }
+        return refuse(console, parser, u"Ya hay una instancia AX310 en ejecución o no se pudo abrir su sesión."_s);
+    }
+
+    QLocalServer instanceServer;
+    instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
+    (void) QLocalServer::removeServer(socketName);
+    if (!instanceServer.listen(socketName))
+        return refuse(console, parser, u"No se pudo iniciar la comunicación local de AX310."_s);
+#endif
+
     // The driver's enums live in Qt-free headers, so moc never sees them and they
     // must be handed to the meta-object system by hand -- otherwise a queued
     // emission from the worker thread has no metatype to marshal through.
@@ -238,7 +281,7 @@ int main(int argc, char* argv[])
     QTimer quitPoll;
     QObject::connect(&quitPoll, &QTimer::timeout, [] {
         if (quitRequested.load())
-            QGuiApplication::quit();
+            QCoreApplication::exit(EXIT_SUCCESS);
     });
     quitPoll.start(QuitPollIntervalMs);
 
@@ -246,12 +289,16 @@ int main(int argc, char* argv[])
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("ax310Device", device.get());
 
-    // Created hidden, then asked for minimised below -- rather than letting the
-    // QML show it and minimising afterwards, which puts the window on screen
-    // before taking it away again. It still gets a taskbar entry, so it is
-    // restored the way any other minimised window is.
+    // The process owns the device session independently of the desktop window.
+    // With a tray available, an automatic launch need not show a window at all.
+    bool const trayAvailable = QSystemTrayIcon::isSystemTrayAvailable();
+    QVariantMap initialProperties {
+        { u"keepRunningOnClose"_s, true },
+        { u"trayAvailable"_s, trayAvailable },
+    };
     if (startMinimised)
-        engine.setInitialProperties({ { u"visible"_s, false } });
+        initialProperties.insert(u"visible"_s, false);
+    engine.setInitialProperties(initialProperties);
 
     QUrl const mainUrl(u"qrc:/qt/qml/AX310/App/gui/Main.qml"_s);
     QObject::connect(
@@ -263,8 +310,68 @@ int main(int argc, char* argv[])
     engine.load(mainUrl);
 
     auto* const mainWindow = qobject_cast<QQuickWindow*>(engine.rootObjects().value(0));
-    if (startMinimised && mainWindow != nullptr)
+    if (startMinimised && mainWindow != nullptr && !trayAvailable)
         mainWindow->showMinimized();
+
+    auto const showControlWindow = [mainWindow] {
+        if (mainWindow != nullptr)
+        {
+            mainWindow->showNormal();
+            mainWindow->raise();
+            mainWindow->requestActivate();
+        }
+    };
+
+    // Closing the control window leaves the session running. The tray provides
+    // a deliberate exit action so device shutdown and saved settings still run.
+    QMenu trayMenu;
+    auto* const openAction = trayMenu.addAction(u"Abrir AX310 Control"_s);
+    trayMenu.addSeparator();
+    auto* const quitAction = trayMenu.addAction(u"Salir completamente"_s);
+    QSystemTrayIcon trayIcon(QIcon::fromTheme(u"audio-card"_s,
+                                             QApplication::style()->standardIcon(QStyle::SP_MediaVolume)));
+    trayIcon.setToolTip(u"AX310 Control"_s);
+    trayIcon.setContextMenu(&trayMenu);
+    QObject::connect(openAction, &QAction::triggered, &app, showControlWindow);
+    QObject::connect(quitAction, &QAction::triggered, &app, [] {
+        QCoreApplication::exit(EXIT_SUCCESS);
+    });
+    QObject::connect(&trayIcon, &QSystemTrayIcon::activated, &app,
+                     [showControlWindow](QSystemTrayIcon::ActivationReason reason) {
+                         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+                             showControlWindow();
+                     });
+    trayIcon.show();
+
+    // A shell or panel can become available after login, so the close behavior
+    // follows the actual tray rather than only the one present at construction.
+    QTimer trayRefresh;
+    QObject::connect(&trayRefresh, &QTimer::timeout, &app, [mainWindow] {
+        if (mainWindow != nullptr)
+        {
+            bool const available = QSystemTrayIcon::isSystemTrayAvailable();
+            if (mainWindow->property("trayAvailable").toBool() != available)
+                mainWindow->setProperty("trayAvailable", available);
+        }
+    });
+    trayRefresh.start(1500);
+
+#ifdef Q_OS_LINUX
+    auto const revealWindow = [&instanceServer, showControlWindow] {
+        while (instanceServer.hasPendingConnections())
+        {
+            auto* const connection = instanceServer.nextPendingConnection();
+            if (connection != nullptr)
+            {
+                connection->disconnectFromServer();
+                connection->deleteLater();
+            }
+            showControlWindow();
+        }
+    };
+    QObject::connect(&instanceServer, &QLocalServer::newConnection, &app, revealWindow);
+    revealWindow();
+#endif
 
     // 2. Hardware Screen UI (ScreenUI.qml) via QQuickView for easy grabbing
     QQuickView view;

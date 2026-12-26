@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ButtonShortcuts.hpp"
+
 #include <ax310/Device.hpp>
 #include <ax310/Event.hpp>
 #include <ax310/HidApiTransport.hpp>
@@ -41,6 +43,9 @@ class DeviceBridge final: public QObject, public IDeviceListener
     Q_PROPERTY(bool panelShowsEffects READ panelShowsEffects WRITE setPanelShowsEffects NOTIFY
                    panelShowsEffectsChanged)
     Q_PROPERTY(bool micMonitor READ micMonitor NOTIFY levelChanged)
+    Q_PROPERTY(QVariantList buttonShortcuts READ buttonShortcuts NOTIFY buttonShortcutsChanged)
+    Q_PROPERTY(QString buttonStatus READ buttonStatus NOTIFY buttonStatusChanged)
+    Q_PROPERTY(QVariantList installedApplications READ installedApplications NOTIFY installedApplicationsChanged)
 
   public:
     /// Builds the seams the driver needs and injects them: a real USB transport,
@@ -97,6 +102,14 @@ class DeviceBridge final: public QObject, public IDeviceListener
     /// Sets how brightly the knob LED rings glow. Confirmed on the hardware.
     /// @param percent Brightness, 0 to 100.
     Q_INVOKABLE void setKnobLedBrightness(int percent);
+
+    [[nodiscard]] QVariantList buttonShortcuts() const;
+    [[nodiscard]] QString buttonStatus() const;
+    [[nodiscard]] QVariantList installedApplications() const;
+    Q_INVOKABLE void refreshInstalledApplications();
+    Q_INVOKABLE QString saveButtonShortcut(int index, QString const& name, QString const& action,
+                                           QString const& target, QString const& colour);
+    Q_INVOKABLE void triggerButtonShortcut(int index);
 
     /// @return What the deck prints under each knob, left to right.
     ///
@@ -223,6 +236,10 @@ class DeviceBridge final: public QObject, public IDeviceListener
     void onDeviceEvent(DeviceEvent const& event) override;
 
   signals:
+    void buttonShortcutsChanged();
+    void buttonStatusChanged();
+    void installedApplicationsChanged();
+
     /// A physical button went down.
     void buttonPressed(ax310::Button button);
 
@@ -262,6 +279,16 @@ class DeviceBridge final: public QObject, public IDeviceListener
 
   private:
     void run();
+    void applyButtonColours();
+
+    // Only production instances persist settings or launch external applications.
+    bool _shortcutsEnabled = false;
+    ButtonShortcuts _shortcuts = defaultButtonShortcuts();
+    mutable std::mutex _shortcutsMutex;
+    std::atomic<bool> _buttonColoursWantWriting { false };
+    QString _buttonStatus;
+    QVariantList _installedApplications;
+
 
     /// Mirrors the driver's own state into this object and announces it.
     ///

@@ -17,6 +17,7 @@
 #include <QBuffer>
 #include <QColor>
 #include <QEventLoop>
+#include <QGuiApplication>
 #include <QImage>
 #include <QMouseEvent>
 #include <QQmlApplicationEngine>
@@ -28,6 +29,7 @@
 #include <QQuickWindow>
 #include <QRect>
 #include <QSGRendererInterface>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QUrl>
 
@@ -258,6 +260,32 @@ TEST_CASE("the desktop window renders", "[gui][render]")
 
     REQUIRE_FALSE(window.isNull());
     CHECK(distinctColours(window) > 3);
+}
+
+TEST_CASE("closing the control window hides it when background mode is enabled", "[gui][render]")
+{
+    auto const previous = QGuiApplication::quitOnLastWindowClosed();
+    QGuiApplication::setQuitOnLastWindowClosed(false);
+    auto const restore = qScopeGuard([previous] { QGuiApplication::setQuitOnLastWindowClosed(previous); });
+
+    RenderHarness harness;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty("ax310Device", &harness.bridge);
+    engine.setInitialProperties({ { QStringLiteral("keepRunningOnClose"), true },
+                                  { QStringLiteral("trayAvailable"), true } });
+    engine.load(QUrl("qrc:/qt/qml/AX310/App/gui/Main.qml"));
+    REQUIRE_FALSE(engine.rootObjects().isEmpty());
+    auto* const window = qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+    REQUIRE(window != nullptr);
+    window->show();
+    CHECK(window->isVisible());
+
+    (void) window->close();
+    CHECK_FALSE(window->isVisible());
+    window->showNormal();
+    CHECK(window->isVisible());
+    CHECK(window->property("keepRunningOnClose").toBool());
+    window->setProperty("keepRunningOnClose", false);
 }
 
 TEST_CASE("the panel is drawn in the colour of the mix being edited", "[gui][render][mix]")

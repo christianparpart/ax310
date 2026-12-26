@@ -10,6 +10,10 @@ add_subdirectory(checks)
 # what makes headless GUI tests possible at all. ax310_app becomes a main() that
 # links it.
 add_library(ax310_gui STATIC
+    app/ButtonShortcuts.cpp
+    app/ButtonShortcuts.hpp
+    app/DesktopApplications.cpp
+    app/DesktopApplications.hpp
     app/DeviceBridge.cpp
     app/DeviceBridge.hpp
     app/Settings.cpp
@@ -53,6 +57,7 @@ qt_add_qml_module(ax310_gui
         gui/RingGauge.qml
         gui/ParamSlider.qml
         gui/ActionTile.qml
+        gui/ButtonEditor.qml
         gui/MixerView.qml
         gui/EffectsView.qml
         gui/Main.qml
@@ -79,7 +84,7 @@ ax310_place_runtime_dlls(ax310_screenshot)
 set_target_properties(ax310_screenshot PROPERTIES AUTOMOC ON)
 
 add_executable(ax310_app app/main.cpp)
-target_link_libraries(ax310_app PRIVATE ax310_gui)
+target_link_libraries(ax310_app PRIVATE ax310_gui Qt6::Network Qt6::Widgets)
 ax310_place_runtime_dlls(ax310_app)
 set_target_properties(ax310_app PROPERTIES AUTOMOC ON)
 
@@ -101,6 +106,8 @@ endif()
 # machine with the deck on it is not available.
 if(AX310_BUILD_TESTS)
     add_executable(ax310_gui_test
+        app/ButtonShortcuts_test.cpp
+        app/DesktopApplications_test.cpp
         app/DeviceBridge_test.cpp
         app/GuiRender_test.cpp
         app/GuiTestMain.cpp
