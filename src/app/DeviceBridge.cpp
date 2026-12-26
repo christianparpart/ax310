@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "DeviceBridge.hpp"
 
+#include "DesktopApplications.hpp"
+
+#include <QColor>
 #include <QFile>
 #include <QMetaType>
 #include <QString>
 #include <QVariantMap>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <span>
@@ -60,6 +64,12 @@ DeviceBridge::DeviceBridge(LogLevel logLevel, QObject* parent):
     _logger { *_ownedLogger },
     _device { _transport, _clock, _logger, *this }
 {
+    _shortcutsEnabled = true;
+    _shortcuts = loadButtonShortcuts();
+    QObject::connect(this, &DeviceBridge::buttonPressed, this, [this](Button button) {
+        if (_device.isConnected())
+            triggerButtonShortcut(static_cast<int>(indexOf(button)));
+    }, Qt::QueuedConnection);
 }
 
 DeviceBridge::DeviceBridge(IHidTransport& transport, IClock& clock, ILogger& logger, QObject* parent):
@@ -142,8 +152,13 @@ void DeviceBridge::run()
             // connect rather than to whoever asks first.
             _levelsWantReading.store(false);
             publishDeviceState();
+            if (_shortcutsEnabled)
+                _buttonColoursWantWriting.store(true);
             continue;
         }
+
+        if (_buttonColoursWantWriting.exchange(false))
+            applyButtonColours();
 
         if (_levelsWantReading.exchange(false))
         {
@@ -162,6 +177,115 @@ void DeviceBridge::run()
             logTo(_logger, LogLevel::Warning, "Read failed: {}", describe(polled.error()));
             _device.disconnect();
         }
+    }
+}
+
+QVariantList DeviceBridge::buttonShortcuts() const
+{
+    std::lock_guard<std::mutex> const lock { _shortcutsMutex };
+    QVariantList list;
+    for (auto const& shortcut: _shortcuts)
+    {
+        list.append(QVariantMap {
+            { QStringLiteral("name"), shortcut.name },
+            { QStringLiteral("action"), shortcut.action },
+            { QStringLiteral("target"), shortcut.target },
+            { QStringLiteral("colour"), shortcut.colour },
+        });
+    }
+    return list;
+}
+
+QString DeviceBridge::buttonStatus() const
+{
+    return _buttonStatus;
+}
+
+QVariantList DeviceBridge::installedApplications() const
+{
+    return _installedApplications;
+}
+
+void DeviceBridge::refreshInstalledApplications()
+{
+    QVariantList apps;
+    for (auto const& app: desktopApplications())
+        apps.append(QVariantMap {
+            { QStringLiteral("id"), app.id },
+            { QStringLiteral("name"), app.name },
+        });
+    _installedApplications = apps;
+    emit installedApplicationsChanged();
+}
+
+QString DeviceBridge::saveButtonShortcut(int index, QString const& name, QString const& action,
+                                         QString const& target, QString const& colour)
+{
+    if (index < 0 || index >= static_cast<int>(ButtonCount))
+        return QStringLiteral("Botón no válido.");
+
+    ButtonShortcut const shortcut { name.trimmed(), action, target.trimmed(), colour.trimmed().toUpper() };
+    if (auto const error = validateButtonShortcut(shortcut); !error.isEmpty())
+        return error;
+
+    if (shortcut.action == QStringLiteral("desktop"))
+    {
+        auto const apps = desktopApplications();
+        if (std::none_of(apps.cbegin(), apps.cend(), [&](DesktopApplication const& app) { return app.id == shortcut.target; }))
+            return QStringLiteral("Selecciona una aplicación disponible.");
+    }
+
+    auto const button = static_cast<Button>(index);
+    if (_shortcutsEnabled && !storeButtonShortcut(button, shortcut))
+        return QStringLiteral("No se pudo guardar la configuración.");
+
+    {
+        std::lock_guard<std::mutex> const lock { _shortcutsMutex };
+        _shortcuts[indexOf(button)] = shortcut;
+    }
+
+    if (_shortcutsEnabled)
+        _buttonColoursWantWriting.store(true);
+
+    emit buttonShortcutsChanged();
+    return {};
+}
+
+void DeviceBridge::triggerButtonShortcut(int index)
+{
+    if (index < 0 || index >= static_cast<int>(ButtonCount) || !_shortcutsEnabled)
+        return;
+
+    ButtonShortcut shortcut;
+    {
+        std::lock_guard<std::mutex> const lock { _shortcutsMutex };
+        shortcut = _shortcuts[static_cast<std::size_t>(index)];
+    }
+    _buttonStatus = QStringLiteral("%1 · %2").arg(shortcut.name, launchButtonShortcut(shortcut));
+    emit buttonStatusChanged();
+}
+
+void DeviceBridge::applyButtonColours()
+{
+    ButtonShortcuts shortcuts;
+    {
+        std::lock_guard<std::mutex> const lock { _shortcutsMutex };
+        shortcuts = _shortcuts;
+    }
+
+    // The driver uses a ten-millisecond gap for writes to the shared LED address.
+    // Keep the same pacing and use only its hardware-confirmed colour API.
+    constexpr std::chrono::milliseconds ColourGap { 10 };
+    for (auto const button: AllButtons)
+    {
+        _clock.sleepFor(ColourGap);
+        QColor const colour(shortcuts[indexOf(button)].colour);
+        auto const level = protocol::DefaultButtonBrightnessPercent;
+        auto const red = protocol::scaledChannel(static_cast<std::uint8_t>(colour.red()), level);
+        auto const green = protocol::scaledChannel(static_cast<std::uint8_t>(colour.green()), level);
+        auto const blue = protocol::scaledChannel(static_cast<std::uint8_t>(colour.blue()), level);
+        if (auto const result = _device.setButtonColour(button, red, green, blue); !result)
+            logTo(_logger, LogLevel::Warning, "setButtonColour failed: {}", describe(result.error()));
     }
 }
 
